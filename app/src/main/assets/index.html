@@ -201,7 +201,13 @@ body.on-settings header { display: none; }
 .segs { display: flex; gap: 4px; }
 .chip { min-height: 28px; min-width: 2.1rem; padding: 0 .5rem; border: 0; border-radius: 99px; background: transparent; color: var(--muted); font: 700 .72rem var(--body); cursor: pointer; }
 .chip[aria-pressed="true"] { background: var(--empty); color: var(--ink); }
-.chart { position: relative; touch-action: pan-y; }
+.chart { position: relative; touch-action: none; user-select: none; -webkit-user-select: none; }
+/* drag-to-zoom: the box you draw, and the line above the chart that shows the zoomed window */
+.zbox { position: absolute; border: 1.5px solid var(--ch-line); background: rgba(31, 78, 121, .12); border-radius: 3px; pointer-events: none; }
+.zbar { display: flex; align-items: center; justify-content: space-between; gap: .5rem; min-height: 28px; padding: 0 .5rem; font-size: .75rem; color: var(--muted); }
+.zbar:empty { display: none; }
+.zbar b { color: var(--ink); font-variant-numeric: tabular-nums; }
+.zbar .zreset { min-height: 28px; padding: 0 .7rem; border: 0; border-radius: 99px; background: var(--empty); color: var(--ink); font: 700 .72rem var(--body); cursor: pointer; }
 .chart-panel { padding-left: .5rem; padding-right: .5rem; }
 .chart-panel > h2, .chart-panel .stats, .chart-panel .chip-row { padding: 0 .5rem; }
 .chart svg { display: block; width: 100%; overflow: visible; }
@@ -694,12 +700,15 @@ function buildChart(m) {
   el.className = "panel chart-panel"; el.id = `ch-${m.key}`;
   el.innerHTML = `<h2 style="margin:0">${esc(m.name)} trend</h2>
     <div class="stats" id="st-${m.key}"></div>
+    <div class="zbar" id="zb-${m.key}"></div>
     <div class="chart" id="cv-${m.key}"></div>
     <div class="chip-row"><div class="segs" data-ck="range">${Object.keys(RANGES).map(r => `<button class="chip" data-v="${r}">${r}</button>`).join("")}</div>
       <div class="segs" data-ck="view" role="group" aria-label="Line"><button class="chip" data-v="M" aria-label="Monthly">M</button><button class="chip" data-v="W" aria-label="Weekly">W</button><button class="chip" data-v="D" aria-label="Daily">D</button></div></div>`;
   $("charts").appendChild(el);
   el.addEventListener("click", e => {
+    if (e.target.closest(".zreset")) { delete ZOOM[m.key]; renderChart(m); return; }
     const b = e.target.closest(".chip"); if (!b) return;
+    if (b.parentElement.dataset.ck === "range") delete ZOOM[m.key];   // picking a range leaves the zoom
     CH[b.parentElement.dataset.ck] = b.dataset.v;
     try { localStorage.setItem("dailydials.chart", JSON.stringify(CH)); } catch {}
     renderCharts();
@@ -727,9 +736,62 @@ function buildChart(m) {
     const ring = cv.querySelector(".pick");
     if (ring) { if (dot) { ring.setAttribute("cx", best.px); ring.setAttribute("cy", st.Y(dot.p[1])); ring.style.display = ""; } else ring.style.display = "none"; }
   };
-  cv.addEventListener("pointerdown", tip);
-  cv.addEventListener("pointermove", e => { if (e.buttons || e.pointerType === "mouse") tip(e); });
+  // drag a box to zoom (both axes, like plotly). A thin flat box zooms the dates only,
+  // a thin tall one the values only. A tap shows the readout; a double-tap goes back.
+  let drag = null, lastTap = 0;
+  const local = e => { const r = cv.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+  cv.addEventListener("pointerdown", e => {
+    if (!cv._state || e.button > 0) return;
+    const [x, y] = local(e);
+    drag = { x, y, x2: x, y2: y, moved: false, id: e.pointerId };
+    try { cv.setPointerCapture(e.pointerId); } catch {}
+  });
+  cv.addEventListener("pointermove", e => {
+    if (!drag) { if (e.pointerType === "mouse") tip(e); return; }
+    const st = cv._state; const [x, y] = local(e);
+    drag.x2 = Math.min(Math.max(x, st.pl), st.pr); drag.y2 = Math.min(Math.max(y, st.pt), st.pb);
+    if (!drag.moved && Math.hypot(x - drag.x, y - drag.y) < 10) return;
+    drag.moved = true;
+    let bx = cv.querySelector(".zbox"); if (!bx) { bx = document.createElement("div"); bx.className = "zbox"; cv.appendChild(bx); }
+    const w = Math.abs(drag.x2 - drag.x), h = Math.abs(drag.y2 - drag.y);
+    // show what the box will do: full height for dates only, full width for values only
+    const xOnly = h < 16, yOnly = !xOnly && w < 16;
+    bx.style.left = `${xOnly || !yOnly ? Math.min(drag.x, drag.x2) : st.pl}px`;
+    bx.style.width = `${yOnly ? st.pr - st.pl : w}px`;
+    bx.style.top = `${xOnly ? st.pt : Math.min(drag.y, drag.y2)}px`;
+    bx.style.height = `${xOnly ? st.pb - st.pt : h}px`;
+    const t = cv.querySelector(".readout-tip"); if (t) t.remove();
+    for (const g of cv.querySelectorAll(".tipline, .pick")) g.style.display = "none";
+  });
+  const end = e => {
+    if (!drag) return;
+    const d = drag; drag = null;
+    const bx = cv.querySelector(".zbox"); if (bx) bx.remove();
+    if (e.type === "pointercancel") return;
+    const st = cv._state;
+    if (!d.moved) {
+      const now = Date.now();
+      if (now - lastTap < 300 && ZOOM[m.key]) { lastTap = 0; delete ZOOM[m.key]; renderChart(m); return; }
+      lastTap = now; tip(e); return;
+    }
+    const w = Math.abs(d.x2 - d.x), h = Math.abs(d.y2 - d.y);
+    if (w < 16 && h < 16) return;
+    const xOnly = h < 16, yOnly = w < 16;
+    const z = { ...(ZOOM[m.key] || {}) };
+    if (xOnly) { delete z.y0; delete z.y1; }   // dates only: values refit to what's left
+    else { const a = st.Yi(d.y), b = st.Yi(d.y2); z.y0 = Math.min(a, b); z.y1 = Math.max(a, b); }
+    if (!yOnly) {   // dates (at least 3 days, so a tiny box can't zoom into nothing)
+      let a = st.Xi(Math.min(d.x, d.x2)), b = st.Xi(Math.max(d.x, d.x2));
+      if (b - a < 3) { const c = (a + b) / 2; a = c - 1.5; b = c + 1.5; }
+      z.x0 = a; z.x1 = b;
+    }
+    if (z.y0 != null && z.y1 - z.y0 < 0.3) { const c = (z.y0 + z.y1) / 2; z.y0 = c - 0.15; z.y1 = c + 0.15; }
+    ZOOM[m.key] = z; renderChart(m);
+  };
+  cv.addEventListener("pointerup", end);
+  cv.addEventListener("pointercancel", end);
 }
+const ZOOM = {};   // per chart: { x0, x1 } dates and/or { y0, y1 } values; not saved, so the app opens unzoomed
 function renderCharts() {
   if (currentTab !== "weight") return;
   for (const m of METRICS) if (!isScale(m)) renderChart(m);
@@ -748,30 +810,53 @@ function renderChart(m) {
     <div><span>30-day change</span><b>${fmtD(ago == null ? null : last[1] - ago)}</b></div>
     <div><span>From target</span><b>${m.target == null ? "–" : fmtD(last[1] - m.target)}</b></div>`;
   const line = CH.view === "M" ? grouped(daily, monthStart) : CH.view === "W" ? grouped(daily, weekStart) : daily;
-  const end = Math.max(today, last[0]) + 3, span = RANGES[CH.range] ?? 366;
-  const start = span === Infinity ? pts[0][0] - 3 : end - span;
-  const visD = pts.filter(p => p[0] >= start), visL = line.filter(p => p[0] >= start - 40);
-  const ys = [...visD.map(p => p[1]), ...visL.filter(p => p[0] >= start).map(p => p[1])];
-  if (m.target != null) ys.push(m.target);
-  if (!ys.length) ys.push(last[1]);
-  let lo = Math.min(...ys), hi = Math.max(...ys);
-  if (hi - lo < 2) { const c = (hi + lo) / 2; lo = c - 1; hi = c + 1; }
-  const step = [0.5, 1, 2, 5, 10, 20].find(s => (hi - lo) / s <= 5) || 50;
-  lo = Math.floor(lo / step) * step; hi = Math.ceil(hi / step) * step;
-  // keep the target off the edges so its label has room
-  if (m.target != null && m.target - lo < step * 0.5) lo -= step;
-  if (m.target != null && hi - m.target < step * 0.5) hi += step;
+  const z = ZOOM[m.key] || {};
+  let end = Math.max(today, last[0]) + 3, span = RANGES[CH.range] ?? 366;
+  let start = span === Infinity ? pts[0][0] - 3 : end - span;
+  if (z.x0 != null) { start = z.x0; end = z.x1; }
+  const visD = pts.filter(p => p[0] >= start && p[0] <= end), visL = line.filter(p => p[0] >= start - 40 && p[0] <= end + 40);
+  let lo, hi, step;
+  if (z.y0 != null) {
+    // zoomed values: exactly the box you drew, with grid lines at round numbers inside it
+    lo = z.y0; hi = z.y1;
+    step = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20].find(s => (hi - lo) / s <= 5) || 50;
+  } else {
+    const ys = [...visD.map(p => p[1]), ...visL.filter(p => p[0] >= start && p[0] <= end).map(p => p[1])];
+    if (m.target != null && z.x0 == null) ys.push(m.target);   // zoomed in on dates, the target only shows if it's near
+    if (!ys.length) ys.push(last[1]);
+    lo = Math.min(...ys); hi = Math.max(...ys);
+    const minSpan = z.x0 != null ? 1 : 2;
+    if (hi - lo < minSpan) { const c = (hi + lo) / 2; lo = c - minSpan / 2; hi = c + minSpan / 2; }
+    step = [0.2, 0.5, 1, 2, 5, 10, 20].find(s => (hi - lo) / s <= 5) || 50;
+    if (z.x0 == null && step < 0.5) step = 0.5;
+    lo = Math.floor(lo / step) * step; hi = Math.ceil(hi / step) * step;
+    // keep the target off the edges so its label has room
+    if (z.x0 == null && m.target != null && m.target - lo < step * 0.5) lo -= step;
+    if (z.x0 == null && m.target != null && hi - m.target < step * 0.5) hi += step;
+  }
+  // the line above the chart: a hint, or the zoomed window with the change across it and a Reset
+  const zb = $(`zb-${m.key}`);
+  if (z.x0 != null || z.y0 != null) {
+    const a = Math.max(start, pts[0][0]), b = Math.min(end, last[0]);
+    const va = at(Math.round(a)), vb = at(Math.round(b));
+    const yr = fmtDay(start, { year: "numeric" }) !== fmtDay(end, { year: "numeric" }) || end - start > 300;
+    const o = yr ? { month: "short", day: "numeric", year: "numeric" } : { month: "short", day: "numeric" };
+    zb.innerHTML = `<span><b>${fmtDay(start, o)} – ${fmtDay(end, o)}</b>${va != null && vb != null && b > a ? ` · ${vb >= va ? "+" : "−"}${Math.abs(vb - va).toFixed(1)}` : ""}</span><button class="zreset" type="button">Reset</button>`;
+  } else zb.innerHTML = "";
   // plot area: a narrow y-axis on the left, almost no right margin (the card's side padding is halved too)
   const W = cv.clientWidth || 340, H = 190, T = 10, B = 24, L = 30, R = 4;
   const P = 6;   // inner padding so the first and last dots are not cut off
   const X = t => L + P + (t - start) / (end - start) * (W - L - R - 2 * P), Y = v => T + (hi - v) / (hi - lo) * (H - T - B);
-  let svg = `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="${esc(m.name)} chart"><defs><clipPath id="cp-${m.key}"><rect x="${L}" y="0" width="${W - L - R}" height="${H}"/></clipPath></defs>`;
-  for (let v = lo; v <= hi + 1e-9; v += step) if (m.target == null || Math.abs(v - m.target) > step * 0.3) svg += `<line x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--line)" stroke-width="1"/><text class="ax" x="${L - 6}" y="${Y(v) + 3.5}" text-anchor="end">${+v.toFixed(1)}</text>`;
-  // x labels: years, months or days depending on the span
-  const days = end - start, ticks = [];
+  const zoomed = z.x0 != null || z.y0 != null;
+  // zoomed, the plot is clipped top and bottom too, so dots outside the box you drew don't spill over
+  const cy = zoomed ? T - 4 : 0, chh = zoomed ? H - B - T + 8 : H;
+  let svg = `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="${esc(m.name)} chart"><defs><clipPath id="cp-${m.key}"><rect x="${L}" y="${cy}" width="${W - L - R}" height="${chh}"/></clipPath></defs>`;
+  for (let v = Math.ceil(lo / step - 1e-9) * step; v <= hi + 1e-9; v += step) if (m.target == null || Math.abs(v - m.target) > step * 0.3) svg += `<line x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--line)" stroke-width="1"/><text class="ax" x="${L - 6}" y="${Y(v) + 3.5}" text-anchor="end">${+v.toFixed(1)}</text>`;
+  // x labels: years, months, weeks or days depending on the span
+  const days = end - start, ticks = [], every = Math.max(1, Math.ceil(days / 5));
   for (let t = Math.ceil(start); t <= end; t++) {
     const s = dayStr(t);
-    if (days > 1100 ? s.endsWith("-01-01") : days > 120 ? s.endsWith("-01") && (days < 400 || ["01", "04", "07", "10"].includes(s.slice(5, 7))) : (t - start) % 7 === 0) ticks.push(t);
+    if (days > 1100 ? s.endsWith("-01-01") : days > 120 ? s.endsWith("-01") && (days < 400 || ["01", "04", "07", "10"].includes(s.slice(5, 7))) : days > 35 ? (t - Math.ceil(start)) % 7 === 0 : (t - Math.ceil(start)) % every === 0) ticks.push(t);
   }
   // keep labels at least ~52px apart so they never run into each other
   let lastX = -1e9;
@@ -789,7 +874,9 @@ function renderChart(m) {
   if (m.target != null) svg += `<line x1="${L}" x2="${W - R}" y1="${Y(m.target)}" y2="${Y(m.target)}" stroke="var(--ch-target)" stroke-width="1.5" stroke-dasharray="4 4"/><text class="ax" x="${L + 2}" y="${Y(m.target) + 13}" text-anchor="start" style="fill:var(--ch-target)">Target</text>`;
   svg += `<circle class="pick" r="6" fill="none" stroke="var(--ink)" stroke-width="2" style="display:none"/><line class="tipline" x1="0" x2="0" y1="${T}" y2="${H - B}" stroke="var(--ink)" stroke-width="1" opacity=".35" style="display:none"/></g></svg>`;
   cv.innerHTML = svg;
-  cv._state = { line: CH.view === "D" ? [] : visL.filter(p => p[0] >= start), dots: visD, X, Y, view: CH.view };
+  cv._state = { line: CH.view === "D" ? [] : visL.filter(p => p[0] >= start && p[0] <= end), dots: visD, X, Y, view: CH.view,
+    Xi: x => start + (x - L - P) / (W - L - R - 2 * P) * (end - start), Yi: y => hi - (y - T) / (H - T - B) * (hi - lo),
+    pl: L, pr: W - R, pt: T, pb: H - B };
 }
 window.addEventListener("resize", () => renderCharts());
 
