@@ -796,6 +796,8 @@ function renderCharts() {
   if (currentTab !== "weight") return;
   for (const m of METRICS) if (!isScale(m)) renderChart(m);
 }
+// y gridlines: about four, at round steps (every 20 lb over years, 5 or 2 when zoomed in)
+const yStep = span => [0.5, 1, 2, 5, 10, 20, 50].find(s => span / s <= 4) || 100;
 function renderChart(m) {
   const cv = $(`cv-${m.key}`); if (!cv) return;
   for (const g of document.querySelectorAll(`#ch-${m.key} .segs`)) for (const b of g.children) b.setAttribute("aria-pressed", String(b.dataset.v === CH[g.dataset.ck]));
@@ -819,7 +821,7 @@ function renderChart(m) {
   if (z.y0 != null) {
     // zoomed values: exactly the box you drew, with grid lines at round numbers inside it
     lo = z.y0; hi = z.y1;
-    step = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20].find(s => (hi - lo) / s <= 5) || 50;
+    step = yStep(hi - lo);
   } else {
     const ys = [...visD.map(p => p[1]), ...visL.filter(p => p[0] >= start && p[0] <= end).map(p => p[1])];
     if (m.target != null && z.x0 == null) ys.push(m.target);   // zoomed in on dates, the target only shows if it's near
@@ -827,8 +829,7 @@ function renderChart(m) {
     lo = Math.min(...ys); hi = Math.max(...ys);
     const minSpan = z.x0 != null ? 1 : 2;
     if (hi - lo < minSpan) { const c = (hi + lo) / 2; lo = c - minSpan / 2; hi = c + minSpan / 2; }
-    step = [0.2, 0.5, 1, 2, 5, 10, 20].find(s => (hi - lo) / s <= 5) || 50;
-    if (z.x0 == null && step < 0.5) step = 0.5;
+    step = yStep(hi - lo);
     lo = Math.floor(lo / step) * step; hi = Math.ceil(hi / step) * step;
     // keep the target off the edges so its label has room
     if (z.x0 == null && m.target != null && m.target - lo < step * 0.5) lo -= step;
@@ -851,7 +852,8 @@ function renderChart(m) {
   // zoomed, the plot is clipped top and bottom too, so dots outside the box you drew don't spill over
   const cy = zoomed ? T - 4 : 0, chh = zoomed ? H - B - T + 8 : H;
   let svg = `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="${esc(m.name)} chart"><defs><clipPath id="cp-${m.key}"><rect x="${L}" y="${cy}" width="${W - L - R}" height="${chh}"/></clipPath></defs>`;
-  for (let v = Math.ceil(lo / step - 1e-9) * step; v <= hi + 1e-9; v += step) if (m.target == null || Math.abs(v - m.target) > step * 0.3) svg += `<line x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--line)" stroke-width="1"/><text class="ax" x="${L - 6}" y="${Y(v) + 3.5}" text-anchor="end">${+v.toFixed(1)}</text>`;
+  // skip a gridline only if the dashed target line would sit right on it (not just because it's near the target)
+  for (let v = Math.ceil(lo / step - 1e-9) * step; v <= hi + 1e-9; v += step) if (m.target == null || Math.abs(Y(v) - Y(m.target)) >= 3) svg += `<line x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--line)" stroke-width="1"/><text class="ax" x="${L - 6}" y="${Y(v) + 3.5}" text-anchor="end">${+v.toFixed(1)}</text>`;
   // x labels: years, months, weeks or days depending on the span
   const days = end - start, ticks = [], every = Math.max(1, Math.ceil(days / 5));
   for (let t = Math.ceil(start); t <= end; t++) {
